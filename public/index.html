@@ -1,0 +1,514 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+  <title>VR Rehabilitación — Formas Geométricas</title>
+  <script src="https://aframe.io/releases/1.4.0/aframe.min.js"></script>
+  <!-- MediaPipe Hands (fallback cuando no hay XRHand nativo) -->
+  <script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js" crossorigin="anonymous"></script>
+  <script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands/hands.js" crossorigin="anonymous"></script>
+  <style>
+    * { margin: 0; padding: 0; box-sizing: border-box; }
+    html, body { width: 100%; height: 100%; overflow: hidden; font-family: Arial, sans-serif; background: #0a0a2e; }
+
+    /* ── HUD general ── */
+    #ui-overlay {
+      position: fixed; top: 0; left: 0; width: 100%; z-index: 999;
+      background: rgba(0,0,0,0.75); color: white;
+      text-align: center; padding: 10px 16px; font-size: 14px;
+    }
+    #hud {
+      position: fixed; top: 46px; left: 50%; transform: translateX(-50%);
+      z-index: 999; display: flex; flex-direction: column; align-items: center; gap: 6px;
+    }
+    #score {
+      background: rgba(0,0,0,0.65); color: #00ff88; font-size: 18px; font-weight: bold;
+      padding: 6px 22px; border-radius: 24px; border: 1px solid #00ff8855;
+    }
+    #barra-cont { width: 200px; height: 8px; background: rgba(255,255,255,0.15); border-radius: 8px; overflow: hidden; }
+    #barra { width: 0%; height: 100%; background: #00ff88; transition: width 0.4s ease; }
+
+    /* ── Banner de nivel ── */
+    #nivel-banner {
+      display: none; position: fixed; top: 50%; left: 50%; transform: translate(-50%, -50%);
+      z-index: 1001; background: rgba(0,0,0,0.92); color: #00cfff; font-size: 28px; font-weight: bold;
+      padding: 32px 52px; border-radius: 18px; border: 2px solid #00cfff; text-align: center;
+      animation: fadeIn 0.4s ease;
+    }
+    @keyframes fadeIn {
+      from { opacity: 0; transform: translate(-50%, -50%) scale(0.85); }
+      to   { opacity: 1; transform: translate(-50%, -50%) scale(1); }
+    }
+
+    /* ── Pantalla completado ── */
+    #completado {
+      display: none; position: fixed; top: 50%; left: 50%; transform: translate(-50%, -50%);
+      z-index: 1000; background: rgba(0,0,0,0.9); color: #00ff88; font-size: 26px; font-weight: bold;
+      padding: 28px 44px; border-radius: 16px; border: 2px solid #00ff88; text-align: center;
+    }
+    #btn-reiniciar {
+      display: none; position: fixed; bottom: 20px; left: 50%; transform: translateX(-50%);
+      z-index: 1000; background: #00ff88; color: #0a0a2e; font-size: 16px; font-weight: bold;
+      padding: 12px 32px; border: none; border-radius: 32px; cursor: pointer;
+    }
+
+    /* ── Cámara webcam (Nivel 2 fallback) ── */
+    #webcam-container {
+      display: none; position: fixed; bottom: 16px; right: 16px; z-index: 998;
+      border: 2px solid #00cfff; border-radius: 12px; overflow: hidden; width: 200px; height: 150px;
+    }
+    #webcam-video  { width: 100%; height: 100%; object-fit: cover; transform: scaleX(-1); }
+    #webcam-canvas { position: absolute; top: 0; left: 0; width: 100%; height: 100%; transform: scaleX(-1); }
+
+    /* ── Indicador de dwell (mano) ── */
+    #dwell-ring {
+      display: none; position: fixed; z-index: 997; pointer-events: none;
+      border-radius: 50%; border: 4px solid rgba(0,207,255,0.4);
+    }
+    #hand-dot {
+      display: none; position: fixed; z-index: 998; pointer-events: none;
+      width: 20px; height: 20px; border-radius: 50%; background: #00cfff;
+      box-shadow: 0 0 12px #00cfff; transform: translate(-50%, -50%);
+    }
+
+    /* ── Label de modo hand tracking ── */
+    #ht-mode {
+      display: none; position: fixed; bottom: 16px; left: 16px; z-index: 999;
+      background: rgba(0,0,0,0.7); color: #00cfff; font-size: 12px;
+      padding: 4px 10px; border-radius: 8px; border: 1px solid #00cfff44;
+    }
+  </style>
+</head>
+<body>
+
+  <div id="ui-overlay">👁️ Mirá un objeto 2 segundos para tocarlo</div>
+  <div id="hud">
+    <div id="score">✅ <span id="count">0</span> / <span id="total">6</span></div>
+    <div id="barra-cont"><div id="barra"></div></div>
+  </div>
+  <div id="nivel-banner"></div>
+  <div id="completado">🎉 ¡Completado!<br><small style="font-size:15px;color:white;">Todos los objetos tocados</small></div>
+  <button id="btn-reiniciar" onclick="reiniciar()">🔄 Reiniciar</button>
+
+  <!-- Webcam overlay para Nivel 2 fallback -->
+  <div id="webcam-container">
+    <video id="webcam-video" autoplay playsinline muted></video>
+    <canvas id="webcam-canvas"></canvas>
+  </div>
+  <div id="hand-dot"></div>
+  <div id="dwell-ring"></div>
+  <div id="ht-mode"></div>
+
+  <!-- ══════════════════════════════════════════
+       ESCENA A-FRAME
+  ══════════════════════════════════════════ -->
+  <a-scene vr-mode-ui="enabled: true" renderer="antialias: true">
+
+    <a-camera id="cam" position="0 1.6 0" look-controls wasd-controls-enabled="false">
+      <!-- Cursor fuse solo activo en Nivel 1 -->
+      <a-entity id="cursor-fuse"
+        cursor="fuse: true; fuseTimeout: 2000"
+        position="0 0 -1"
+        geometry="primitive: ring; radiusInner: 0.02; radiusOuter: 0.03"
+        material="color: white; shader: flat"
+        animation__fuse="property: scale; startEvents: fusing; from: 1 1 1; to: 0.1 0.1 0.1; dur: 2000"
+        animation__leave="property: scale; startEvents: mouseleave; to: 1 1 1; dur: 300">
+      </a-entity>
+    </a-camera>
+
+    <a-sky color="#0a0a2e"></a-sky>
+    <a-light type="ambient" intensity="0.8"></a-light>
+    <a-light type="directional" position="1 3 2" intensity="0.6"></a-light>
+
+    <!-- CÍRCULOS ROJOS -->
+    <a-torus id="obj1" class="interactive" position="-2 1.6 -4"
+      radius="0.4" radius-tubular="0.08" color="#FF2244"
+      animation="property: rotation; to: 0 360 0; dur: 8000; loop: true; easing: linear">
+    </a-torus>
+    <a-torus id="obj2" class="interactive" position="2 1.7 -4"
+      radius="0.35" radius-tubular="0.07" color="#FF4466"
+      animation="property: rotation; to: 0 0 360; dur: 6000; loop: true; easing: linear">
+    </a-torus>
+    <a-torus id="obj3" class="interactive" position="0 2.2 -5"
+      radius="0.5" radius-tubular="0.1" color="#CC1133"
+      animation="property: rotation; to: 360 0 0; dur: 7000; loop: true; easing: linear">
+    </a-torus>
+
+    <!-- TRIÁNGULOS AMARILLOS -->
+    <a-cone id="obj4" class="interactive" position="1 1.3 -3.5"
+      radius-bottom="0.4" height="0.7" color="#FFD700"
+      animation="property: rotation; to: 0 360 0; dur: 9000; loop: true; easing: linear">
+    </a-cone>
+    <a-cone id="obj5" class="interactive" position="-1 1.3 -3.5"
+      radius-bottom="0.35" height="0.6" color="#FFC107"
+      animation="property: rotation; to: 0 0 360; dur: 7500; loop: true; easing: linear">
+    </a-cone>
+    <a-cone id="obj6" class="interactive" position="0 1 -3.5"
+      radius-bottom="0.45" height="0.8" color="#FFEB3B"
+      animation="property: rotation; to: 360 360 0; dur: 9500; loop: true; easing: linear">
+    </a-cone>
+
+  </a-scene>
+
+  <!-- ══════════════════════════════════════════
+       LÓGICA DEL JUEGO
+  ══════════════════════════════════════════ -->
+  <script>
+  const TOTAL = 6;
+  const COLORES_ORIG = {
+    obj1:'#FF2244', obj2:'#FF4466', obj3:'#CC1133',
+    obj4:'#FFD700', obj5:'#FFC107', obj6:'#FFEB3B'
+  };
+
+  let nivel = 1;
+  let score = 0;
+  let audioCtx = null;
+
+  // ── Audio ──────────────────────────────────────────────────────────────────
+  function chime() {
+    try {
+      if (!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+      const o = audioCtx.createOscillator(), g = audioCtx.createGain();
+      o.connect(g); g.connect(audioCtx.destination);
+      o.type = 'sine';
+      o.frequency.setValueAtTime(880, audioCtx.currentTime);
+      o.frequency.exponentialRampToValueAtTime(1320, audioCtx.currentTime + 0.12);
+      g.gain.setValueAtTime(0.25, audioCtx.currentTime);
+      g.gain.exponentialRampToValueAtTime(0.001, audioCtx.currentTime + 0.3);
+      o.start(); o.stop(audioCtx.currentTime + 0.3);
+    } catch(e) {}
+  }
+
+  // ── Tocar un objeto ────────────────────────────────────────────────────────
+  function tocar(el) {
+    if (el.dataset.tocado === 'true') return;
+    el.dataset.tocado = 'true';
+    el.setAttribute('color', '#00ff88');
+    el.setAttribute('animation__hit', 'property: scale; to: 1.8 1.8 1.8; dur: 200');
+    setTimeout(() => el.setAttribute('visible', 'false'), 220);
+    chime();
+    score++;
+    document.getElementById('count').textContent = score;
+    document.getElementById('barra').style.width = (score / TOTAL * 100) + '%';
+
+    if (score >= TOTAL) {
+      if (nivel === 1) {
+        setTimeout(iniciarNivel2, 800);
+      } else {
+        document.getElementById('completado').style.display = 'block';
+        document.getElementById('btn-reiniciar').style.display = 'block';
+        detenerHandTracking();
+      }
+    }
+  }
+
+  // ── Reinicio ───────────────────────────────────────────────────────────────
+  function reiniciar() {
+    nivel = 1;
+    score = 0;
+    document.getElementById('count').textContent = 0;
+    document.getElementById('barra').style.width = '0%';
+    document.getElementById('completado').style.display = 'none';
+    document.getElementById('btn-reiniciar').style.display = 'none';
+    document.getElementById('ui-overlay').textContent = '👁️ Mirá un objeto 2 segundos para tocarlo';
+
+    document.querySelectorAll('.interactive').forEach(el => {
+      el.dataset.tocado = 'false';
+      el.setAttribute('visible', 'true');
+      el.setAttribute('scale', '1 1 1');
+      el.removeAttribute('animation__hit');
+      el.setAttribute('color', COLORES_ORIG[el.id]);
+    });
+
+    document.getElementById('cursor-fuse').setAttribute('visible', 'true');
+    detenerHandTracking();
+    document.getElementById('ht-mode').style.display = 'none';
+  }
+
+  // ── Nivel 1: listeners del cursor gaze ────────────────────────────────────
+  document.querySelector('a-scene').addEventListener('loaded', () => {
+    document.querySelectorAll('.interactive').forEach(el => {
+      el.addEventListener('click', () => { if (nivel === 1) tocar(el); });
+    });
+  });
+
+  // ══════════════════════════════════════════════════════════════════════════
+  //  NIVEL 2 — Hand Tracking
+  // ══════════════════════════════════════════════════════════════════════════
+
+  const DWELL_MS = 2000;
+  const dwellState = {};
+
+  function iniciarNivel2() {
+    nivel = 2;
+    score = 0;
+
+    document.querySelectorAll('.interactive').forEach(el => {
+      el.dataset.tocado = 'false';
+      el.setAttribute('visible', 'true');
+      el.setAttribute('scale', '1 1 1');
+      el.removeAttribute('animation__hit');
+      el.setAttribute('color', COLORES_ORIG[el.id]);
+      dwellState[el.id] = { startTime: null, active: false };
+    });
+
+    document.getElementById('count').textContent = 0;
+    document.getElementById('barra').style.width = '0%';
+    document.getElementById('cursor-fuse').setAttribute('visible', 'false');
+
+    mostrarBanner(
+      '🖐️ ¡Nivel 2!<br><small style="font-size:16px;color:white;font-weight:normal;">Ahora tocá los objetos con tu mano<br>Mantenela 2 segundos en la zona</small>',
+      3000,
+      () => {
+        document.getElementById('ui-overlay').textContent = '🖐️ Tocá los objetos con tu mano (2 seg)';
+        iniciarHandTracking();
+      }
+    );
+  }
+
+  function mostrarBanner(html, duracion, cb) {
+    const b = document.getElementById('nivel-banner');
+    b.innerHTML = html;
+    b.style.display = 'block';
+    setTimeout(() => { b.style.display = 'none'; if (cb) cb(); }, duracion);
+  }
+
+  // ── Proyectar posición 3D de un objeto A-Frame a coordenadas de pantalla ──
+  function worldToScreen(aEntity) {
+    const obj3d   = aEntity.object3D;
+    const camera  = document.getElementById('cam').getObject3D('camera');
+    if (!obj3d || !camera) return null;
+
+    const pos = new THREE.Vector3();
+    obj3d.getWorldPosition(pos);
+    pos.project(camera);
+
+    const w = window.innerWidth, h = window.innerHeight;
+    return {
+      x: (pos.x * 0.5 + 0.5) * w,
+      y: (-pos.y * 0.5 + 0.5) * h,
+      r: Math.max(40, 120 / (Math.abs(pos.z) + 1))
+    };
+  }
+
+  // ── Procesar posición de la mano en pantalla ───────────────────────────────
+  function procesarPosicionMano(handPos) {
+    if (!handPos) {
+      resetDwellAll();
+      ocultarHandDot();
+      return;
+    }
+
+    mostrarHandDot(handPos.x, handPos.y);
+
+    const now = performance.now();
+    let sobreAlguno = false;
+
+    document.querySelectorAll('.interactive').forEach(el => {
+      if (el.dataset.tocado === 'true') return;
+
+      const sp = worldToScreen(el);
+      if (!sp) return;
+
+      const dx = handPos.x - sp.x;
+      const dy = handPos.y - sp.y;
+      const dentro = Math.sqrt(dx * dx + dy * dy) < sp.r;
+
+      if (dentro) {
+        sobreAlguno = true;
+        const ds = dwellState[el.id];
+        if (!ds.active) { ds.active = true; ds.startTime = now; }
+
+        const progress = Math.min((now - ds.startTime) / DWELL_MS, 1);
+        mostrarDwellRing(sp.x, sp.y, sp.r, progress);
+
+        if (progress >= 1) {
+          tocar(el);
+          resetDwellAll();
+          ocultarDwellRing();
+        }
+      } else {
+        if (dwellState[el.id]) {
+          dwellState[el.id].active = false;
+          dwellState[el.id].startTime = null;
+        }
+      }
+    });
+
+    if (!sobreAlguno) ocultarDwellRing();
+  }
+
+  function resetDwellAll() {
+    Object.keys(dwellState).forEach(k => {
+      dwellState[k].active = false;
+      dwellState[k].startTime = null;
+    });
+  }
+
+  // ── Indicadores visuales ───────────────────────────────────────────────────
+  function mostrarHandDot(x, y) {
+    const d = document.getElementById('hand-dot');
+    d.style.display = 'block';
+    d.style.left = x + 'px';
+    d.style.top  = y + 'px';
+  }
+  function ocultarHandDot() { document.getElementById('hand-dot').style.display = 'none'; }
+
+  function mostrarDwellRing(x, y, r, progress) {
+    const ring = document.getElementById('dwell-ring');
+    const size = r * 2;
+    ring.style.display = 'block';
+    ring.style.left    = (x - r) + 'px';
+    ring.style.top     = (y - r) + 'px';
+    ring.style.width   = size + 'px';
+    ring.style.height  = size + 'px';
+    ring.style.background = `conic-gradient(#00cfff ${Math.round(progress * 360)}deg, rgba(0,207,255,0.15) 0deg)`;
+  }
+  function ocultarDwellRing() { document.getElementById('dwell-ring').style.display = 'none'; }
+
+  // ══════════════════════════════════════════════════════════════════════════
+  //  HAND TRACKING — selección de fuente
+  // ══════════════════════════════════════════════════════════════════════════
+
+  let htCleanup = null;
+
+  function iniciarHandTracking() {
+    // Intentar WebXR Hand Input primero
+    const scene    = document.querySelector('a-scene');
+    const xrMgr    = scene && scene.renderer && scene.renderer.xr;
+    const xrSess   = xrMgr && xrMgr.getSession && xrMgr.getSession();
+    const tieneXRH = xrSess && Array.from(xrSess.inputSources || []).some(s => s.hand);
+
+    if (tieneXRH) {
+      iniciarXRHandTracking(xrMgr);
+    } else {
+      iniciarMediaPipeHands();
+    }
+  }
+
+  function detenerHandTracking() {
+    if (htCleanup) { htCleanup(); htCleanup = null; }
+    ocultarHandDot();
+    ocultarDwellRing();
+    resetDwellAll();
+    document.getElementById('webcam-container').style.display = 'none';
+  }
+
+  // ── Opción A: WebXR Hand Input (headset) ──────────────────────────────────
+  function iniciarXRHandTracking(xrMgr) {
+    document.getElementById('ht-mode').textContent = '🎮 XR Hand Tracking nativo';
+    document.getElementById('ht-mode').style.display = 'block';
+
+    let running = true;
+
+    function tick() {
+      if (!running) return;
+      const session  = xrMgr.getSession && xrMgr.getSession();
+      const frame    = xrMgr.getFrame    && xrMgr.getFrame();
+      const refSpace = xrMgr.getReferenceSpace && xrMgr.getReferenceSpace();
+
+      if (session && frame && refSpace) {
+        for (const src of session.inputSources) {
+          if (!src.hand) continue;
+          const joint = src.hand.get('index-finger-tip');
+          if (!joint) continue;
+          const pose = frame.getJointPose(joint, refSpace);
+          if (!pose) continue;
+
+          const p = pose.transform.position;
+          const v = new THREE.Vector3(p.x, p.y, p.z);
+          const cam = document.getElementById('cam').getObject3D('camera');
+          if (cam) {
+            v.project(cam);
+            procesarPosicionMano({
+              x: (v.x * 0.5 + 0.5) * window.innerWidth,
+              y: (-v.y * 0.5 + 0.5) * window.innerHeight
+            });
+          }
+          break;
+        }
+      }
+      requestAnimationFrame(tick);
+    }
+
+    requestAnimationFrame(tick);
+    htCleanup = () => { running = false; };
+  }
+
+  // ── Opción B: MediaPipe Hands vía webcam ──────────────────────────────────
+  function iniciarMediaPipeHands() {
+    document.getElementById('ht-mode').textContent = '📷 MediaPipe (webcam)';
+    document.getElementById('ht-mode').style.display = 'block';
+    document.getElementById('webcam-container').style.display = 'block';
+
+    const video  = document.getElementById('webcam-video');
+    const canvas = document.getElementById('webcam-canvas');
+    const ctx2d  = canvas.getContext('2d');
+    let running  = true;
+    let camUtil  = null;
+    let handsInst = null;
+
+    video.addEventListener('loadedmetadata', () => {
+      canvas.width  = video.videoWidth;
+      canvas.height = video.videoHeight;
+    });
+
+    handsInst = new Hands({
+      locateFile: f => `https://cdn.jsdelivr.net/npm/@mediapipe/hands/${f}`
+    });
+    handsInst.setOptions({
+      maxNumHands: 1,
+      modelComplexity: 1,
+      minDetectionConfidence: 0.7,
+      minTrackingConfidence: 0.5
+    });
+
+    handsInst.onResults(results => {
+      if (!running) return;
+      ctx2d.clearRect(0, 0, canvas.width, canvas.height);
+
+      if (!results.multiHandLandmarks || !results.multiHandLandmarks.length) {
+        procesarPosicionMano(null);
+        return;
+      }
+
+      // Landmark 8 = punta del índice
+      const tip = results.multiHandLandmarks[0][8];
+
+      // MediaPipe devuelve coordenadas normalizadas [0,1]; el video está
+      // espejado en CSS, así que invertimos X para que coincida con pantalla.
+      const sx = (1 - tip.x) * window.innerWidth;
+      const sy = tip.y * window.innerHeight;
+
+      // Punto en el canvas mini (sin invertir, el canvas también está espejado por CSS)
+      ctx2d.beginPath();
+      ctx2d.arc(tip.x * canvas.width, tip.y * canvas.height, 6, 0, Math.PI * 2);
+      ctx2d.fillStyle = '#00cfff';
+      ctx2d.fill();
+
+      procesarPosicionMano({ x: sx, y: sy });
+    });
+
+    camUtil = new Camera(video, {
+      onFrame: async () => { if (handsInst && running) await handsInst.send({ image: video }); },
+      width: 320, height: 240
+    });
+
+    camUtil.start().catch(err => {
+      console.error('Cámara no disponible:', err);
+      document.getElementById('ht-mode').textContent = '❌ Sin cámara — permisos denegados';
+    });
+
+    htCleanup = () => {
+      running = false;
+      if (camUtil)   camUtil.stop();
+      if (handsInst) handsInst.close();
+      document.getElementById('webcam-container').style.display = 'none';
+    };
+  }
+
+  window.reiniciar = reiniciar;
+  </script>
+</body>
+</html>
